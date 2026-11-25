@@ -6,6 +6,7 @@ import distutils.util
 import enum
 import functools
 import glob
+import http.client
 import itertools
 import logging
 import math
@@ -258,7 +259,40 @@ class AutodetectError(Exception):
     pass
 
 
-def auto_detect_irq_mask(cpu_mask, cores_per_irq_core):
+# GCE machine families whose NIC (gVNIC) has a queue per vCPU and where one thread of each IRQ core is enough for
+# the NIC IRQs, so the core's sibling thread can run a shard. The list is by family, not by the gve driver, because
+# the softirq cost per packet differs by family (z4d about half of c4 and z3), so each family needs its own
+# measurement before it is added.
+ONE_THREAD_PER_IRQ_CORE_GCE_FAMILIES = ('z4d',)
+
+
+@functools.cache
+def gce_machine_type():
+    """
+    Return the GCE machine type of this VM, e.g. 'z4d-highmem-16-highlssd', or None when not running on GCE or the
+    metadata server doesn't answer. The DMI product name is checked first, so other machines never query the network.
+    """
+    try:
+        with open('/sys/class/dmi/id/product_name') as f:
+            if f.read().strip() != 'Google Compute Engine':
+                return None
+        req = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1/instance/machine-type',
+                                     headers={'Metadata-Flavor': 'Google'})
+        # The metadata server is link-local: bypass any http_proxy from the environment
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as res:
+            return res.read().decode().strip().rsplit('/', 1)[-1]
+    except (OSError, http.client.HTTPException):  # OSError includes urllib.error.URLError and timeouts
+        return None
+
+
+def one_thread_per_irq_core():
+    """True when only one thread of each IRQ core should take IRQs: see ONE_THREAD_PER_IRQ_CORE_GCE_FAMILIES."""
+    machine_type = gce_machine_type()
+    return bool(machine_type) and machine_type.split('-')[0] in ONE_THREAD_PER_IRQ_CORE_GCE_FAMILIES
+
+
+def auto_detect_irq_mask(cpu_mask, cores_per_irq_core, one_thread_per_core=False):
     """
     The logic of auto-detection of what was once a 'mode' is generic and is all about the amount of CPUs and NUMA
     nodes that are present and a restricting 'cpu_mask'.
@@ -270,6 +304,11 @@ def auto_detect_irq_mask(cpu_mask, cores_per_irq_core):
     * more than 16 CPU cores: use a single CPU core for each 16 CPU cores and distribute them evenly among all
       present NUMA nodes. We will also make sure all NUMA nodes have exactly the same amount of IRQ cores.
 
+    With 'one_thread_per_core', the "up to 16 CPU cores" case uses only the first CPU thread of the IRQ core, and its
+    sibling threads stay in the compute set. Bigger machines keep whole IRQ cores: with several IRQ CPUs, the NIC's Rx
+    IRQs must be spread among them, and this script doesn't recognise the 'gve' Rx IRQs, so they can all land on one
+    CPU.
+
     An AutodetectError exception is raised if 'cpu_mask' is defined in a way that there is a different number of threads
     and/or cores among different NUMA nodes. In such a case a user needs to provide
     an IRQ CPUs definition explicitly using 'irq_cpu_mask' parameter.
@@ -277,6 +316,7 @@ def auto_detect_irq_mask(cpu_mask, cores_per_irq_core):
     :param cpu_mask: CPU mask that defines which out of present CPUs can be considered for tuning
     :param cores_per_irq_core number of cores to allocate a single IRQ core out of, e.g. 6 means allocate a single IRQ
                               core out of every 6 CPU cores.
+    :param one_thread_per_core: use one CPU thread of the IRQ core instead of the whole core, up to 16 CPU cores
     :return: CPU mask to bind IRQs to, a.k.a. irq_cpu_mask
     """
     cores_key = 'cores'
@@ -314,7 +354,7 @@ def auto_detect_irq_mask(cpu_mask, cores_per_irq_core):
     elif num_cores <= 4:
         return run_hwloc_calc(['--restrict', cpu_mask, 'PU:0'])
     elif num_cores <= cores_per_irq_core:
-        return run_hwloc_calc(['--restrict', cpu_mask, 'core:0'])
+        return run_hwloc_calc(['--restrict', cpu_mask, 'core:0.pu:0' if one_thread_per_core else 'core:0'])
     else:
         # Big machine.
         # Let's allocate a full core out of every cores_per_irq_core cores.
@@ -360,7 +400,8 @@ class PerfTunerBase(metaclass=abc.ABCMeta):
         else:
             if not check_sysfs_numa_topology_is_valid():
                 raise PerfTunerBase.InvalidNUMATopologyException("NUMA topology information is corrupted")
-            self.irqs_cpu_mask = auto_detect_irq_mask(self.cpu_mask, self.cores_per_irq_core)
+            self.irqs_cpu_mask = auto_detect_irq_mask(self.cpu_mask, self.cores_per_irq_core,
+                                                      one_thread_per_irq_core())
 
         self.__is_aws_i3_nonmetal_instance = None
         self.__metadata_token_value = None
