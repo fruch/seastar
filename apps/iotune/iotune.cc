@@ -44,6 +44,7 @@
 #include <seastar/core/thread.hh>
 #include <seastar/core/sstring.hh>
 #include <seastar/core/posix.hh>
+#include <seastar/core/align.hh>
 #include <seastar/core/aligned_buffer.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/app-template.hh>
@@ -288,13 +289,15 @@ public:
 
 class random_issuer : public position_generator {
     size_t _buffer_size;
+    uint64_t _first_position;
     uint64_t _last_position;
     std::uniform_int_distribution<uint64_t> _pos_distribution;
 public:
-    random_issuer(size_t buffer_size, uint64_t last_position)
+    random_issuer(size_t buffer_size, uint64_t first_position, uint64_t last_position)
         : _buffer_size(buffer_size)
+        , _first_position(first_position)
         , _last_position(last_position)
-        , _pos_distribution(0, (last_position / buffer_size) - 1)
+        , _pos_distribution(0, ((last_position - first_position) / buffer_size) - 1)
     {}
 
     virtual bool is_sequential() const {
@@ -302,7 +305,7 @@ public:
     }
 
     virtual uint64_t get_pos() {
-        uint64_t pos = _pos_distribution(random_generator) * _buffer_size;
+        uint64_t pos = _first_position + _pos_distribution(random_generator) * _buffer_size;
         if (pos >= _last_position) {
             throw invalid_position();
         }
@@ -467,11 +470,22 @@ private:
     uint64_t _forced_random_write_io_buffer_size;
     uint64_t _forced_random_read_io_buffer_size;
 
-    std::unique_ptr<position_generator> get_position_generator(size_t buffer_size, pattern access_pattern) {
+    // Random reads use the lower half of the data written by the sequential phase and
+    // random writes the upper half, which is discarded before each random write run.
+    // So random writes land on free blocks, as on a filesystem with online discard
+    // and free space, instead of overwriting live data, which is much slower on some
+    // SSDs. Random reads still read written data.
+    uint64_t random_write_start() const {
+        return align_down(_file_size / 2, _file.disk_write_dma_alignment());
+    }
+
+    std::unique_ptr<position_generator> get_position_generator(size_t buffer_size, pattern access_pattern, access_type io_type) {
         if (access_pattern == pattern::sequential) {
             return std::make_unique<sequential_issuer>(buffer_size, _file_size);
+        } else if (io_type == access_type::read) {
+            return std::make_unique<random_issuer>(buffer_size, 0, random_write_start());
         } else {
-            return std::make_unique<random_issuer>(buffer_size, _file_size);
+            return std::make_unique<random_issuer>(buffer_size, random_write_start(), _file_size);
         }
     }
 
@@ -548,19 +562,22 @@ public:
 
     future<io_rates> read_workload(size_t buffer_size, pattern access_pattern, unsigned max_os_concurrency, std::chrono::duration<double> duration, std::vector<unsigned>& rates, bool _ = true) {
         buffer_size = calculate_buffer_size(access_pattern, buffer_size, _file.disk_read_dma_alignment(), access_type::read);
-        auto worker = std::make_unique<io_worker>(buffer_size, duration, std::make_unique<read_request_issuer>(_file), get_position_generator(buffer_size, access_pattern), rates);
+        auto worker = std::make_unique<io_worker>(buffer_size, duration, std::make_unique<read_request_issuer>(_file), get_position_generator(buffer_size, access_pattern, access_type::read), rates);
         return do_workload(std::move(worker), max_os_concurrency);
     }
 
     future<io_rates> write_workload(size_t buffer_size, pattern access_pattern, unsigned max_os_concurrency, std::chrono::duration<double> duration, std::vector<unsigned>& rates, bool with_warmup = true) {
         buffer_size = calculate_buffer_size(access_pattern, buffer_size, _file.disk_write_dma_alignment(), access_type::write);
-        auto worker = std::make_unique<io_worker>(buffer_size, duration, std::make_unique<write_request_issuer>(_file), get_position_generator(buffer_size, access_pattern), rates, with_warmup);
+        if (access_pattern == pattern::random) {
+            // Punch a hole (a discard with online discard) and commit it before measuring.
+            co_await _file.discard(random_write_start(), _file_size - random_write_start());
+            co_await _file.flush();
+        }
+        auto worker = std::make_unique<io_worker>(buffer_size, duration, std::make_unique<write_request_issuer>(_file), get_position_generator(buffer_size, access_pattern, access_type::write), rates, with_warmup);
         bool update_file_size = worker->is_sequential();
-        return do_workload(std::move(worker), max_os_concurrency, update_file_size).then([this] (io_rates r) {
-            return _file.flush().then([r = std::move(r)] () mutable {
-                return make_ready_future<io_rates>(std::move(r));
-            });
-        });
+        auto r = co_await do_workload(std::move(worker), max_os_concurrency, update_file_size);
+        co_await _file.flush();
+        co_return r;
     }
 
     future<> stop() {
